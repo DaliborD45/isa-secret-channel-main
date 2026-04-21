@@ -1,394 +1,530 @@
-#define _DEFAULT_SOURCE // Keep this as the first line
-
-// Standard C++ Libraries
-#include <iostream>
-#include <vector>
-#include <string>
-#include <fstream>
-#include <optional>
-#include <array>
-#include <cstring>
-#include <unistd.h>
-// Networking Libraries for Linux
-#include <arpa/inet.h>
-#include <netdb.h>
-#include <netinet/in.h>
-#include <netinet/ip_icmp.h>
-#include <sys/socket.h>
-
-// OpenSSL Libraries
-#include <openssl/aes.h>
-#include <openssl/conf.h>
-#include <openssl/evp.h>
-#include <openssl/rand.h>
-#include <openssl/err.h>
-
-// Custom Project Headers
+/**
+ * @author Dalibor Detko xdetkod00
+ * @name client.cpp
+ */
 #include "client.h"
-#include "secret.h"
-#include "errors.h"
-#include "cipher.h"
 
+// Global atomic flag for safe signal handling across threads
+volatile sig_atomic_t is_going_client = 1;
 
-// Pomocná funkcia na výpis hex dát
-template<typename Container>
-void print_data(const std::string& label, const Container& data, bool as_string = false) {
-  std::cout << label << " (" << data.size() << " bytes): ";
-
-  if (as_string) {
-      // Ak chceme výpis ako string, použijeme std::cout.write
-      // Je to efektívny spôsob, ako vypísať buffer presne danej dĺžky.
-      std::cout.write(reinterpret_cast<const char*>(data.data()), data.size());
-  } else {
-      // Ak chceme výpis ako hex (predvolené správanie)
-      for (unsigned char byte : data) {
-          std::cout << std::hex << std::setw(2) << std::setfill('0') << static_cast<int>(byte) << " ";
-      }
-  }
-  std::cout << std::dec << std::endl;
+/**
+ * @brief Signal handler for graceful shutdown on SIGINT/SIGTERM
+ */
+void SignalHandlerClient(int signum) {
+  is_going_client = 0;
 }
 
-
-Client::Client(std::string encryption_key, std::string IPAddress)
+Client::Client(std::vector<unsigned char> &encryption_key, std::string destination_ip, bool is_verbose_mode)
 {
   this->encryption_key = encryption_key;
-  this->IPAddress = IPAddress;
+  this->destination_ip = destination_ip;
+  this->is_verbose_mode = is_verbose_mode; 
+  // IPv4 addresses don't contain colons, IPv6 addresses do
+  this->is_ipv4 = destination_ip.find(':') == std::string::npos; 
 }
 
 bool Client::GenerateInitialVector(std::array<unsigned char, 16> &iv)
 {
-  // if (RAND_bytes(iv.data(), iv.size()) != 1)
-  // {
-  //   std::cerr << "Error: Failed to generate random IV." << std::endl;
-  //   return false;
-  // }
-
-  // return true;
-  const unsigned char printable_start = 32;  // space
-  const unsigned char printable_end = 126;   // tilde (~)
-  const int printable_range = printable_end - printable_start + 1;
-
-  std::vector<unsigned char> buffer(iv.size());
-
-  // Generate raw random bytes first
-  if (RAND_bytes(buffer.data(), buffer.size()) != 1)
+  // RAND_bytes() generates cryptographically strong random bytes for IV
+  if (RAND_bytes(iv.data(), iv.size()) != 1)
   {
-      std::cerr << "Error: Failed to generate random bytes." << std::endl;
-      return false;
-  }
-
-  // Map each byte to printable ASCII range
-  for (size_t i = 0; i < buffer.size(); ++i)
-  {
-      iv[i] = static_cast<unsigned char>(printable_start + (buffer[i] % printable_range));
+    throw ClientError("Error: Failed to generate random IV.", ReturnCode::RuntimeError);
   }
 
   return true;
-
 }
 
 int Client::OpenFile(const std::string &filename, std::ifstream &file)
 {
+  // Open file in binary mode to preserve exact byte content
   file.open(filename, std::ios::binary);
 
-  // Check if the open operation failed
   if (!file.is_open())
   {
-    std::cerr << "Error: Could not open file '" << filename << "'" << std::endl;
-    return ReturnCode::WrongFilePath;
+    throw ClientError("Error: Could not open file", ReturnCode::RuntimeError);
   }
 
   return ReturnCode::OK;
 }
 
+void Client::ExtractFilename(std::string file_path, std::string &filename)
+{
+  // find_last_of() searches for last occurrence of any character in set
+  size_t last_slash_pos = file_path.find_last_of("/\\");
 
+  if (last_slash_pos == std::string::npos) {
+      // std::string::npos indicates no slash found, entire path is filename
+      filename = file_path;
+  } else {
+      // substr() extracts substring starting after the last slash
+      filename = file_path.substr(last_slash_pos + 1);
+  }
+}
 
 int Client::ProcessFile(std::string filePath)
 {
-  // Sequence number for packets
+
+  // signal() registers handlers for graceful shutdown on signals
+  signal(SIGTERM, SignalHandlerClient); // Termination request
+  signal(SIGINT, SignalHandlerClient);  // CTRL+C interrupt
+
+  // Select ICMP header size based on IP version (different structures)
+  icmp_header_size = is_ipv4 ? sizeof(icmphdr) : sizeof(icmp6_hdr);
+
+  if (is_verbose_mode)
+  {
+    std::cout << "File processing started..." << std::endl;
+  }
+
   int sequence_number = 0;
   
-  //cipher object handling encryption
   Cipher cipher;
 
-  //handling initial vector
+  // IV (Initialization Vector) for AES encryption randomness
   std::array<unsigned char,16> iv;
 
-  //for file
   std::ifstream file;
 
-  //here, we store 16kb chunks of data
+  // Reserve 16KB buffer for file chunk processing
   std::vector<unsigned char>fileContentBuffer(FILE_CHUNK);
 
-  // Creates socket, that will be used when sending packets
   int sock_fd;
-  sock_fd = socket(AF_INET, SOCK_RAW, IPPROTO_ICMP);
+
+  // socket() creates raw socket for ICMP packets
+  if (is_ipv4)
+  {
+    // AF_INET = IPv4, SOCK_RAW = raw socket, IPPROTO_ICMP = ICMP protocol
+    sock_fd = socket(AF_INET, SOCK_RAW, IPPROTO_ICMP);
+
+  }
+  else{
+    // AF_INET6 = IPv6, IPPROTO_ICMPV6 = ICMPv6 protocol
+    sock_fd = socket(AF_INET6, SOCK_RAW, IPPROTO_ICMPV6);
+  }
   
   if (sock_fd < 0)
   {
-    perror("Packet was not initialized");
-    return ReturnCode::SOCKET_ERROR; 
+    throw ClientError("Could not init socket", ReturnCode::SocketError);
   }
   
+  // Generate random IV for this encryption session
   Client::GenerateInitialVector(iv);
 
-  int status = OpenFile(filePath, file);
+  OpenFile(filePath, file);
 
-  if (status != ReturnCode::OK)
-  {
-    return status;
-  }
-
-  //extract file path
-  std::string full_path = filePath;
-  size_t last_slash_pos = full_path.find_last_of("/\\");
-  std::string filename = full_path.substr(last_slash_pos + 1);
-
-  // Create start packet, then we will send whole file
-  CreateStartPacket(iv,filename.length(), filename, sock_fd, sequence_number);
+  std::string filename;
   
+  ExtractFilename(filePath, filename);
+
+  // Send initial packet with filename and IV to server
+  CreateStartPacket(iv,filename, sock_fd, sequence_number);
+  
+  // Initialize AES encryption context with key and IV
   bool isOkay = cipher.EncryptInit(encryption_key, iv);
+  
   if (!isOkay){
-    perror("something went wrong");
-    return ReturnCode::OpenSSlError;
+    throw ClientError("Encryption init failed", ReturnCode::CryptoError); 
   }
 
-  while (file.read(reinterpret_cast<char*>(fileContentBuffer.data()), fileContentBuffer.size()) || file.gcount() > 0)
+  // Read file in 16KB chunks until EOF or signal interruption
+  // read() attempts to read specified bytes, gcount() returns actual bytes read
+  while (is_going_client && (file.read(reinterpret_cast<char*>(fileContentBuffer.data()), fileContentBuffer.size()) || file.gcount() > 0))
   {
-    //read bytes from file
+    // gcount() returns number of characters extracted by last unformatted input operation
     std::size_t bytes_read = file.gcount();
-    std::cout << "i have read " << bytes_read<< " in chunk number" << sequence_number << std::endl;
 
     if (bytes_read == 0) continue;
 
+    // Resize buffer to match actual bytes read (last chunk may be smaller)
     fileContentBuffer.resize(bytes_read);
 
+    // EVP_MAX_BLOCK_LENGTH accounts for padding (up to one full block)
     std::vector<unsigned char>ciphertext(fileContentBuffer.size() + EVP_MAX_BLOCK_LENGTH,0);
 
+    // Encrypt the entire 16KB chunk
     bool isEncryptionUpdateOkay = cipher.EncryptUpdate(fileContentBuffer, ciphertext);
-    // print_data("fileContentBuffer ",fileContentBuffer,true);
-    // print_data("ciphertext ",ciphertext,false);
-    // std::cout << "ciphertextsize " <<ciphertext.size() << std::endl;
 
     if (!isEncryptionUpdateOkay)
     {
-      perror("Encryption failed");
-      return ReturnCode::EncryptionFailed;
+      throw ClientError("Encryption update failed", ReturnCode::CryptoError); 
     }
-    print_data("iv is", iv, true);  
+
     size_t offset = 0;
 
+    // Split encrypted chunk into smaller packets for transmission
     while (offset < ciphertext.size())
     {
+      // std::min() selects smaller value to handle last partial packet
       const size_t payload_size = std::min((size_t)PAYLOAD_SIZE, ciphertext.size() - offset);
-      std::cout << "offset is " << offset << std::endl;
       
+      // Extract payload chunk using iterator range constructor
       std::vector<unsigned char> payload_chunk(
         ciphertext.begin() + offset, 
         ciphertext.begin() + offset + payload_size
       );
 
-      std::cout << "payload chunk of packet " << sequence_number << "is " << payload_chunk.size() << std::endl;
+      if (is_verbose_mode)
+      {
+        std::cout << "sent payload chunk of size " << payload_chunk.size() << std::endl;
+      }
 
       CreateDataPacket(payload_chunk.data(), payload_chunk.size(), sequence_number, sock_fd);
-
       offset += payload_size;
     }
   }
-  bool isOkayFinal = cipher.EncryptFinal(fileContentBuffer);
-  std::cout << "fileContentBuffer.size at final " << fileContentBuffer.size() << std::endl;
-  
-  if(!isOkayFinal){
-    perror("EncryptFinal went wrong: ");
-    return ReturnCode::OpenSSlError;
+
+  // Handle graceful shutdown on signal
+  if (!is_going_client)
+  {
+    if (is_verbose_mode)
+    {
+      std::cout << "\nshutting down program gracefully" << std::endl;
+    }
+
+    // Send termination packet and cleanup resources
+    CreateEndPacket(0, filename.length(), filename,sequence_number, sock_fd);
+    close(sock_fd); // close() releases socket file descriptor
+    file.close();
+    return ReturnCode::OK;
   }
 
+  // Finalize encryption to flush any remaining buffered data
+  bool isOkayFinal = cipher.EncryptFinal(fileContentBuffer);
+  
+  if(!isOkayFinal){
+    throw ClientError("Encryption final failed", ReturnCode::CryptoError); 
+  }
+
+  // Send final encrypted data if any remains
   if (fileContentBuffer.size() > 0)
   {
-    print_data("ciphertext end is",fileContentBuffer);
     CreateDataPacket(fileContentBuffer.data(), fileContentBuffer.size(), sequence_number, sock_fd);
   }
 
-  //send end packet, with additional checks
+  // Send end packet with checksum validation
   CreateEndPacket(0, filename.length(), filename,sequence_number, sock_fd);
+  
   close(sock_fd);
   file.close();
+
+  if (is_verbose_mode)
+  {
+    std::cout << "file has been successfully sent.." << std::endl;
+  }
+
   return ReturnCode::OK;
 }
 
-unsigned short Client::CalculateChecksum(void *data, int data_len)
-{
-  // Cast to unsigned short, since we want to move in memory by 2 bytes
-  unsigned short *buffer = (unsigned short *)data;
 
-  // Sum has to be 32 bit, because two 16 bit numbers can overflow 16 bit
-  unsigned int sum = 0;
-  unsigned short result;
-
-  for (sum = 0; data_len > 1; data_len -= 2)
-  {
-    //Add value, where pointer is pointing
-    sum += *buffer;
-
-    //Move pointer by 16 bits
-    buffer++;
-  }
-
-  // If total length of buffer is odd number, it means we have still 8 bits we need to count in
-  if (data_len == 1)
-  {
-    sum += *(unsigned char *)buffer;
-  }
-
-  // Folding
-  sum = (sum >> 16) + (sum & 0xFFFF);
-  sum += (sum >> 16);
-
-  // Here we do ones complement 
-  result = ~sum;
-  return result;
-}
 
 int Client::CreateEndPacket(uint8_t checksum, uint8_t filename_length, std::string filename, int &sequence_number, int sock_fd)
 {
-  int total_packet_size = sizeof(icmphdr) + sizeof(CipheredEndPacketHeader) + filename_length;
+  // Calculate total packet size: ICMP header + custom header + filename
+  uint16_t total_packet_size = icmp_header_size + sizeof(CipheredEndPacketHeader) + filename_length;
 
   std::vector<unsigned char>packet(total_packet_size,0);
 
-  struct CipheredEndPacketHeader *protocol_packet_header =  reinterpret_cast<CipheredEndPacketHeader*>(packet.data() + sizeof(icmphdr));
+  // reinterpret_cast converts pointer to custom header structure
+  struct CipheredEndPacketHeader *protocol_packet_header =  reinterpret_cast<CipheredEndPacketHeader*>(packet.data() + icmp_header_size);
 
-  protocol_packet_header->protocol_id = htons(PROTOCOL_ID);
+  // htons() converts host to network byte order (big endian)
+  protocol_packet_header->protocol_id = htons(PROTOCOL_ID); 
   protocol_packet_header->code = END_PACKET_TYPE;
-
+  protocol_packet_header->total_packet_size = htons(total_packet_size);
   protocol_packet_header->filename_len = filename_length;
-  protocol_packet_header->checksum = 0x00;
 
+  // memcpy() copies filename bytes into packet after header
   std::memcpy(
-    packet.data() + sizeof(icmphdr) + sizeof(CipheredEndPacketHeader),
+    packet.data() + icmp_header_size + sizeof(CipheredEndPacketHeader),
     filename.data(),
     filename_length
   );
 
   CreateIcmpPacket(packet.data(), total_packet_size, sequence_number);
 
-  SendPacket(packet.data(), total_packet_size, sock_fd);
+  SendPacket(packet.data(), total_packet_size, sock_fd, sequence_number);
+
   return ReturnCode::OK;
 }
 
 
-int Client::CreateStartPacket(std::array<unsigned char,16>iv, uint8_t filename_length, std::string filename, int sock_fd, int &sequence_number)
+int Client::CreateStartPacket(std::array<unsigned char,16>iv, std::string filename, int sock_fd, int &sequence_number)
 {
-  int total_packet_size = sizeof(icmphdr) + sizeof(CipheredStartPacketHeader) + filename_length;
-
+  uint8_t filename_len = filename.size();
+  uint16_t total_packet_size = icmp_header_size + sizeof(CipheredStartPacketHeader) + filename_len;
   std::vector<unsigned char>packet(total_packet_size,0);
 
-  struct CipheredStartPacketHeader *protocol_packet_header =  reinterpret_cast<CipheredStartPacketHeader*>(packet.data() + sizeof(icmphdr));
+  struct CipheredStartPacketHeader *protocol_packet_header =  reinterpret_cast<CipheredStartPacketHeader*>(packet.data() + icmp_header_size);
 
+  // Fill custom protocol header with transfer initialization data
+  protocol_packet_header->total_packet_size = htons(total_packet_size);
   protocol_packet_header->protocol_id = htons(PROTOCOL_ID);
   protocol_packet_header->code = START_PACKET_TYPE;
+  protocol_packet_header->iv = iv; // Send IV to server for decryption
+  protocol_packet_header->filename_len = filename_len;
   
-  print_data("iv is ",iv,true);
-
-  protocol_packet_header->iv = iv;
-  protocol_packet_header->filename_len = filename_length;
-  
+  // Copy filename string into packet payload
   std::memcpy(
-    packet.data() + sizeof(icmphdr) + sizeof(CipheredStartPacketHeader), // Cieľ: adresa hneď za ICMP hlavičkou
-    filename.data(),         // Zdroj: náš pripravený protokol
-    filename_length          // Dĺžka: presná veľkosť nášho protokolu
+    packet.data() + icmp_header_size + sizeof(CipheredStartPacketHeader), 
+    filename.data(),         
+    filename_len          
   );
 
   CreateIcmpPacket(packet.data(), total_packet_size,sequence_number);
 
-  SendPacket(packet.data(),total_packet_size, sock_fd);
+  SendPacket(packet.data(),total_packet_size, sock_fd, sequence_number);
   return ReturnCode::OK;
 }
 
 int Client::CreateIcmpPacket(unsigned char *packet, int total_packet_size, int &sequence_number)
 {
+  if (is_ipv4)
+  {
+    struct icmphdr *icmp_header = (struct icmphdr *)packet;
 
-  struct icmphdr *icmp_header = (struct icmphdr *)packet;
-
-  // Vyplnění hlavičky pro Echo Request
-  icmp_header->type = ICMP_ECHO; // Hodnota 8, you dont have to do htons, because its only 1 byte
-  icmp_header->code = 0;
-  icmp_header->un.echo.id = htons(12345);   // Identifikátor (převedený na network byte order)
-  icmp_header->un.echo.sequence = htons((uint16_t)sequence_number); // Pořadové číslo 1
-  icmp_header->checksum = 0;
-
-  icmp_header->checksum = CalculateChecksum(packet, total_packet_size); //Calculating for whole payload (our whole protocol)
-  
-  // Increment sequence number for next packet
-  sequence_number++;
+    // ICMP_ECHO = type 8 (echo request), no htons needed for 8 bit values
+    icmp_header->type = ICMP_ECHO;
+    icmp_header->code = 0; // Code 0 is standard for echo request
+    icmp_header->un.echo.id = htons(PROCESS_ID); // Static ID, could be dynamic for parallel transfers
+    icmp_header->un.echo.sequence = htons((uint16_t)sequence_number);
+    icmp_header->checksum = 0; // Set to 0 before calculating checksum
+    icmp_header->checksum = Utils::CalculateChecksum(packet, total_packet_size); 
+  }
+  else{
+    struct icmp6_hdr *icmp6_header = (struct icmp6_hdr *)packet;
+    // ICMP6_ECHO_REQUEST = type 128 for IPv6 echo request
+    icmp6_header->icmp6_type = ICMP6_ECHO_REQUEST;
+    icmp6_header->icmp6_code = 0;
+    icmp6_header->icmp6_id = htons(PROCESS_ID);
+    icmp6_header->icmp6_seq = htons((uint16_t)sequence_number);
+    icmp6_header->icmp6_cksum = 0; // OS kernel calculates ICMPv6 checksum automatically    
+  }
 
   return ReturnCode::OK;
 }
 
 int Client::CreateDataPacket(unsigned char *payload,uint16_t payload_length,  int &sequence_number, int &sock_fd)
 {
-  // Here we create payload, defined by our protocol
-  std::cout << "sizeof(CipheredDataPacketHeader)" << sizeof(CipheredDataPacketHeader) << std::endl;
-  std::cout << "payload_length" << payload_length << std::endl;
-  std::cout << "sizeof(icmphdr)" << sizeof(icmphdr) << std::endl;
-
   int protocol_packet_size = sizeof(CipheredDataPacketHeader) + payload_length;
-  std::cout << "sizeof(protocol_packet_size)" << protocol_packet_size << std::endl;
 
-  int total_packet_size = sizeof(icmphdr) + protocol_packet_size;
+  uint16_t total_packet_size = icmp_header_size + protocol_packet_size;
 
-  //Here we create ICMP packet
   std::vector<unsigned char>packet(total_packet_size,0);
-  std::cout << "payload_length is " << payload_length << std::endl;
 
-  struct CipheredDataPacketHeader *protocol_packet_header =  reinterpret_cast<CipheredDataPacketHeader*>(packet.data() + sizeof(icmphdr));
+  struct CipheredDataPacketHeader *protocol_packet_header =  reinterpret_cast<CipheredDataPacketHeader*>(packet.data() + icmp_header_size);
 
+  // Fill custom header with packet metadata
   protocol_packet_header->protocol_id = htons((uint16_t)PROTOCOL_ID);
   protocol_packet_header->code = DATA_PACKET_TYPE;
-
+  protocol_packet_header->total_packet_size = htons(total_packet_size);
+  // htonl() converts 32 bit value from host to network byte order
   protocol_packet_header->sequence_number = htonl(sequence_number);
   protocol_packet_header->ciphered_data_length = htons(payload_length);
-   
+  
+  // Calculate checksum of encrypted payload for corruption detection
+  uint16_t checksum = Utils::CalculateChecksum(payload, payload_length);
+  protocol_packet_header->checksum = htons(checksum);
+
+  // memcpy() copies encrypted data after header
   std::memcpy(
-    packet.data() + sizeof(icmphdr) + sizeof(CipheredDataPacketHeader),
+    packet.data() + icmp_header_size + sizeof(CipheredDataPacketHeader),
     payload,          
     payload_length           
   );
 
   CreateIcmpPacket(packet.data(), total_packet_size,sequence_number);
 
-  SendPacket(packet.data(),total_packet_size, sock_fd);
+  SendPacket(packet.data(),total_packet_size, sock_fd, sequence_number);
+
   return ReturnCode::OK;
 }
 
-int Client::SendPacket(unsigned char *packet, int packet_len, int sock_fd)
+int Client::SendPacket(unsigned char *packet, int packet_len, int sock_fd, int &sequence_number)
 {
-  std::cout << "packet len is"<< packet_len << std::endl;
-  const char *destination_ip = "127.0.0.1"; // IP adresa ze zadání
-  struct sockaddr_in dest_addr;
+  ssize_t status;
+  // sockaddr_storage is generic structure for any address family
+  struct sockaddr_storage dest_addr_storage; 
+  socklen_t addr_len;
 
-  dest_addr.sin_family = AF_INET;
-  dest_addr.sin_port = 0; // Port se u ICMP nepoužívá
-  inet_pton(AF_INET, destination_ip, &dest_addr.sin_addr);
+  // memset() fills memory with specified byte value (0 = null)
+  std::memset(&dest_addr_storage, 0, sizeof(dest_addr_storage));
 
-  ssize_t status = sendto(sock_fd, packet, packet_len, 0, (struct sockaddr *)&dest_addr, sizeof(dest_addr)) < 0;
-  if (status)
+  if (is_ipv4)
   {
-    perror("Odosielanie štartovacieho paketu zlyhalo");
-    std::cout << "Packet was not sent" << std::endl;
-    return ReturnCode::PacketNotSent;
+    // reinterpret_cast converts generic storage to IPv4 specific structure
+    struct sockaddr_in *dest_addr = reinterpret_cast<struct sockaddr_in *>(&dest_addr_storage);
+    addr_len = sizeof(struct sockaddr_in);
+
+    // Configure IPv4 address structure
+    dest_addr->sin_family = AF_INET; // Address family IPv4
+    dest_addr->sin_port = 0; // Port 0 for ICMP (no port concept)
+
+    // inet_pton() converts IP string to binary network format
+    // Returns 1 on success, 0 if invalid format, negative on error
+    int ip_status = inet_pton(AF_INET, destination_ip.data(), &dest_addr->sin_addr);
+    if (ip_status != 1)
+    {
+        throw ClientError("Could not convert IP address", ReturnCode::WrongArgument);
+    }
   }
+  else 
+  {
+    struct sockaddr_in6 *dest_addr = reinterpret_cast<struct sockaddr_in6 *>(&dest_addr_storage);
+    addr_len = sizeof(struct sockaddr_in6);
+
+    // Configure IPv6 address structure
+    dest_addr->sin6_family = AF_INET6;
+    dest_addr->sin6_port = 0;
+    dest_addr->sin6_flowinfo = 0; // Traffic class and flow label
+    dest_addr->sin6_scope_id = 0; // Interface scope for link local addresses
+
+
+    // inet_pton() converts IPv6 string to binary format
+    int ip_status =inet_pton(AF_INET6, destination_ip.c_str(), &dest_addr->sin6_addr);
+    if (ip_status!= 1)
+    {
+        throw ClientError("Could not convert IPv6 address", ReturnCode::WrongArgument);
+    }
+  }
+
+  // sendto() transmits data through socket to specified address
+  status = sendto(sock_fd, packet, packet_len, 0, (struct sockaddr *)&dest_addr_storage, addr_len);
+  if (status < 0)
+  {
+      throw ClientError("Packet was not sent", ReturnCode::PacketNotSent);
+  }
+
+  // Wait for ACK from server unless signal interruption occurred
+  if (is_going_client)
+  {
+
+    WaitForReply(sock_fd, sequence_number, dest_addr_storage, addr_len);
+  }
+
+  sequence_number++;
   return ReturnCode::OK;
 }
-
 
 /**
- * nedokaze sa server zotavit s erroru
+ * @brief Waits for ACK or ERROR response from server for sent packet
+ * This is simplified acknowledgment system compared to full TCP implementation
  */
+int Client::WaitForReply(int sock_fd, uint32_t expected_seq,sockaddr_storage&source_address, socklen_t &addr_len)
+{ 
+    struct timeval tv;
+    tv.tv_sec = 3;  // 3 sekundy
+    tv.tv_usec = 0; // 0 mikrosekúnd
 
+    if (setsockopt(sock_fd, SOL_SOCKET, SO_RCVTIMEO, (const char *)&tv, sizeof tv) < 0)
+    {
+        throw ClientError("Error: Failed to set socket timeout", ReturnCode::SocketError);
+    }
 
- /**
-  * odosielame nejaky maly string -> DONE
-  * odosielanie vacsieno stringu -> TODO
-  * odosielanie 2 a viac malych stringov -> TODO
-  * odosielanie ultra velkych stringov -> TODO
-  */
+    struct timeval tv_reset;
+    tv_reset.tv_sec = 0;
+    tv_reset.tv_usec = 0;
+
+    // Loop until valid reply received or signal interruption
+    while(true && is_going_client) 
+    {
+      std::vector<unsigned char> buffer(MAXIMUM_TRANSITION_UNIT);
+
+      // recvfrom() receives data and stores sender address
+      ssize_t bytes_received = recvfrom(sock_fd, buffer.data(), buffer.size(), 0,
+                                      (struct sockaddr *)&source_address, &addr_len);
+
+      // Continue waiting if no data received yet                              
+      if (bytes_received < 0)
+      {
+          if (errno == EWOULDBLOCK || errno == EAGAIN)
+          {
+              setsockopt(sock_fd, SOL_SOCKET, SO_RCVTIMEO, (const char *)&tv_reset, sizeof tv_reset); // Reset
+              throw ClientError("Error: Server ACK timeout (3 seconds)", ReturnCode::PacketNotSent);
+          }
+          
+          continue; 
+      }
+
+      if (is_ipv4) {
+          
+        const struct ip *ip_header = reinterpret_cast<const struct ip*>(buffer.data());
+        // ip_hl = header length in 32 bit words, multiply by 4 for bytes
+        int ip_header_len = ip_header->ip_hl * 4;
+
+        size_t icmp_header_size = sizeof(icmphdr);
+        const struct icmphdr *icmp_header = reinterpret_cast<const struct icmphdr*>(buffer.data() + ip_header_len);
+
+        // Verify packet is ICMP Echo Reply for our process
+        // ntohs() converts network byte order to host byte order
+        if (icmp_header->type == ICMP_ECHOREPLY &&
+            ntohs(icmp_header->un.echo.id) == PROCESS_ID)
+        {
+            size_t payload_offset = ip_header_len + icmp_header_size;
+
+            const CipheredPacketBaseHeader* custom_header = reinterpret_cast<const CipheredPacketBaseHeader*>(buffer.data() + payload_offset);
+
+            // Check if server sent error response
+            if (custom_header->code == ERROR_PACKET_TYPE)
+            {
+              throw ClientError("error from server", ReturnCode::SocketError);
+            }
+
+            const CipheredAckPacketHeader* ack_payload = 
+                reinterpret_cast<const CipheredAckPacketHeader*>(buffer.data() + payload_offset);
+            
+            // ntohl() converts 32 bit value from network to host byte order
+            uint32_t acked_seq_num = ntohl(ack_payload->sequence_number_acked);
+
+            // Verify ACK is for our expected sequence number
+            if (ack_payload->code == ACK_PACKET_TYPE &&
+                acked_seq_num == expected_seq)
+            {
+                return ReturnCode::OK; 
+            }
+            else {
+              continue; // Ignore mismatched ACKs
+            }
+            
+        }
+        else {
+            continue; // Ignore non reply packets
+        }
+
+      } else { // IPv6 handling
+          size_t icmp_header_size = sizeof(icmp6_hdr);
+
+          const struct icmp6_hdr *icmp6_header = reinterpret_cast<const struct icmp6_hdr*>(buffer.data());
+
+          // Verify ICMPv6 Echo Reply for our process
+          if (icmp6_header->icmp6_type == ICMP6_ECHO_REPLY &&
+              ntohs(icmp6_header->icmp6_id) == PROCESS_ID)
+          {
+              size_t payload_offset = icmp_header_size;
+              const CipheredPacketBaseHeader* custom_header = reinterpret_cast<const CipheredPacketBaseHeader*>(buffer.data() + payload_offset);
+              
+              // Throw exception if server reports error
+              if (custom_header->code == ERROR_PACKET_TYPE)
+              {
+                throw ClientError("error from server", ReturnCode::SocketError);
+              }
+
+              const CipheredAckPacketHeader* ack_payload = 
+                  reinterpret_cast<const CipheredAckPacketHeader*>(buffer.data() + payload_offset);
+
+              uint32_t acked_seq_num = ntohl(ack_payload->sequence_number_acked);
+
+              // Verify ACK packet with matching sequence number
+              if (ack_payload->code == ACK_PACKET_TYPE &&
+                  acked_seq_num == expected_seq)
+              {
+                  return ReturnCode::OK; 
+              } else {
+                  continue;
+              }
+          } else {
+              continue; // Ignore packets not for us
+          }
+      }
+    } 
+    return ReturnCode::OK;
+}
